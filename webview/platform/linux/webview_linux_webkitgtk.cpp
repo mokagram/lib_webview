@@ -2601,18 +2601,17 @@ void Instance::startProcess() {
 	auto serviceLauncher = Gio::SubprocessLauncher::new_(
 		Gio::SubprocessFlags::NONE_);
 
-	// mokaGram: the DMA-BUF renderer breaks mini apps on many drivers.
-	serviceLauncher.setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", false);
+	// mokaGram: Keep WebKit's composited backing store available while
+	// avoiding GPU buffer imports. Disabling the renderer entirely can leave
+	// transparent regions on Wayland (WebKit bug 324730).
+	serviceLauncher.setenv("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1", false);
 
 	if (_platform == Platform::Wayland
 			&& _mode == WindowMode::Embedded
 			&& _glBackend == Ui::GL::Backend::Raster) {
 		serviceLauncher.setenv("LIBGL_ALWAYS_SOFTWARE", "1", true);
 		serviceLauncher.setenv("GSK_RENDERER", "cairo", true);
-		serviceLauncher.setenv("GDK_DISABLE", "gl", true);
-		serviceLauncher.setenv("GDK_DEBUG", "gl-disable", true);
-		serviceLauncher.setenv("GDK_GL", "disable", true);
-		serviceLauncher.setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", true);
+		// Keep software GL available to WebKit for compositing video and UI.
 	} else if (_platform == Platform::Any || _mode == WindowMode::External) {
 		const auto token = ::base::Platform::XdgActivationToken().toStdString();
 		if (!token.empty()) {
