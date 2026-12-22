@@ -962,7 +962,6 @@ Instance::Instance(Config config) {
 				_window.get(),
 				config.parent,
 				Qt::FramelessWindowHint));
-		_widget->show();
 	}
 
 	setOpaqueBg(config.opaqueBg);
@@ -1497,6 +1496,10 @@ Available Availability() {
 
 bool HiddenSupported() {
 	return true;
+}
+
+bool KnownVulnerable() {
+	return false;
 }
 
 bool SupportsEmbedAfterCreate() {

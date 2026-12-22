@@ -36,6 +36,7 @@
 #include <QtWidgets/QWidget>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -75,8 +76,10 @@ constexpr auto kExternalMessageType = "tdesktop_external_bot_webapp";
 constexpr auto kExternalShellSource = "shell";
 constexpr auto kMaxPopupAnchorDimension = 32768;
 constexpr auto kMaxWaylandPopupAnchorHandleBytes = 4096;
+constexpr auto kMinSecureVersion = std::array{ 2, 54, 3 };
 
 std::string SocketPath;
+bool ResolvedVulnerable = false;
 
 [[nodiscard]] std::string GenerateSecret() {
 	auto bytes = QByteArray();
@@ -556,6 +559,7 @@ private:
 	[[nodiscard]] QMargins windowFrameExtents() const;
 	void setupToplevelFrameExtents();
 	void updateWindowFrameExtents();
+	void updateMinimumSize();
 	void showWindow();
 	void setupX11Embedding();
 
@@ -607,7 +611,8 @@ private:
 	Gio::Subprocess _serviceProcess;
 
 	Platform _platform = Platform::Any;
-	Ui::GL::Backend _glBackend;
+	bool _vulnerable = false;
+	bool _gpu = false;
 	::base::unique_qptr<QWidget> _widget;
 	::base::unique_qptr<QObject> _x11FocusReturnFilter;
 	::base::unique_qptr<Compositor> _compositor;
@@ -619,6 +624,7 @@ private:
 	GtkCssProvider *_backgroundProvider = nullptr;
 	QString _waylandPopupAnchorHandle;
 	QMargins _windowMargins;
+	QSize _initialSize;
 	std::vector<QRectF> _shellDragRegions;
 	std::vector<QRectF> _shellNoDragRegions;
 	bool _windowSupportsAlpha = true;
@@ -670,7 +676,11 @@ Instance::Instance(bool remoting, WindowMode mode)
 #else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 		: Platform::Any;
 #endif // !DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
-	_glBackend = Ui::GL::ChooseBackendDefault(Ui::GL::CheckCapabilities());
+	const auto glBackend = Ui::GL::ChooseBackendDefault(
+		Ui::GL::CheckCapabilities());
+	const auto rhiOpenGL = (glBackend == Ui::GL::Backend::QRhi)
+		&& !Ui::GL::WidgetsRhiVulkan();
+	_gpu = (glBackend == Ui::GL::Backend::OpenGL) || rhiOpenGL;
 	startProcess();
 }
 
@@ -716,6 +726,10 @@ bool Instance::create(Config config) {
 					? "Inter-process communication failure"
 					: "Unknown error"));
 			return false;
+		} else if (config.refusedVulnerableHandler && _vulnerable) {
+			LOG(("WebView Error: Refused vulnerable WebKitGTK."));
+			config.refusedVulnerableHandler();
+			return false;
 		}
 
 #ifdef DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
@@ -723,16 +737,9 @@ bool Instance::create(Config config) {
 			auto widget = qobject_cast<QQuickWidget*>(_widget);
 			if (!widget) {
 				[[maybe_unused]] static const auto Inited = [&] {
-					switch (_glBackend) {
-					case Ui::GL::Backend::Raster:
-						QQuickWindow::setGraphicsApi(
-							QSGRendererInterface::Software);
-						break;
-					case Ui::GL::Backend::OpenGL:
-						QQuickWindow::setGraphicsApi(
-							QSGRendererInterface::OpenGL);
-						break;
-					}
+					QQuickWindow::setGraphicsApi(_gpu
+						? QSGRendererInterface::OpenGL
+						: QSGRendererInterface::Software);
 					return true;
 				}();
 				_widget = ::base::make_unique_q<QQuickWidget>(config.parent);
@@ -740,7 +747,6 @@ bool Instance::create(Config config) {
 				_compositor->setWidget(widget);
 			}
 			widget->setClearColor(config.opaqueBg);
-			widget->show();
 		}
 #else // DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 		if (_compositor) {
@@ -773,6 +779,7 @@ bool Instance::create(Config config) {
 	_dataRequestRedirectHost = std::move(config.dataRequestRedirectHost);
 	_windowStyle = config.windowStyle;
 	_windowMargins = config.windowMargins;
+	_initialSize = config.initialSize;
 	_shellMessageToken = std::move(config.shellMessageToken);
 
 	if (_remoting) {
@@ -847,7 +854,6 @@ bool Instance::create(Config config) {
 				}
 				return ::base::EventFilterResult::Continue;
 			});
-			_widget->show();
 			break;
 		case Platform::X11:
 			_widget.reset(
@@ -875,7 +881,6 @@ bool Instance::create(Config config) {
 					}).get());
 				return ::base::EventFilterResult::Continue;
 			});
-			_widget->show();
 			break;
 		}
 
@@ -1097,6 +1102,7 @@ bool Instance::create(Config config) {
 			instance->announceCustomWindowFrame();
 			instance->setupToplevelFrameExtents();
 			instance->updateWindowFrameExtents();
+			instance->updateMinimumSize();
 		}),
 		this);
 	if (!gtk_native_get_surface) {
@@ -1115,6 +1121,7 @@ bool Instance::create(Config config) {
 		G_CALLBACK(+[](Instance *instance) {
 			// GTK 4 takes the shadow width only in compute-size.
 			instance->updateWindowFrameExtents();
+			instance->updateMinimumSize();
 			gtk_widget_queue_resize(instance->_window);
 		}),
 		this);
@@ -1596,6 +1603,21 @@ void Instance::setupToplevelFrameExtents() {
 				margins.top(),
 				margins.bottom());
 
+			auto boundsWidth = 0;
+			auto boundsHeight = 0;
+			gdk_toplevel_size_get_bounds(size, &boundsWidth, &boundsHeight);
+			if (!instance->_initialSize.isEmpty()) {
+				const auto minimum = (instance->_initialSize
+					* PageScale(instance->_window)
+				).shrunkBy(margins).boundedTo(
+					QSize(boundsWidth, boundsHeight)
+				).grownBy(margins);
+				gdk_toplevel_size_set_min_size(
+					size,
+					minimum.width(),
+					minimum.height());
+			}
+
 			// GTK fits the shadow into the bounds too, give it back.
 			auto width = gint();
 			auto height = gint();
@@ -1603,9 +1625,6 @@ void Instance::setupToplevelFrameExtents() {
 				GTK_WINDOW(instance->_window),
 				&width,
 				&height);
-			auto boundsWidth = 0;
-			auto boundsHeight = 0;
-			gdk_toplevel_size_get_bounds(size, &boundsWidth, &boundsHeight);
 			if (width < boundsWidth && height < boundsHeight) {
 				return;
 			}
@@ -1635,6 +1654,16 @@ void Instance::updateWindowFrameExtents() {
 		margins.right(),
 		margins.top(),
 		margins.bottom());
+}
+
+void Instance::updateMinimumSize() {
+	if (!customWindowFrame()
+			|| gtk_native_get_surface
+			|| _initialSize.isEmpty()) {
+		return;
+	}
+	const auto minimum = _initialSize * PageScale(_window);
+	gtk_widget_set_size_request(_window, minimum.width(), minimum.height());
 }
 
 void Instance::showWindow() {
@@ -2098,6 +2127,15 @@ ResolveResult Instance::resolve() {
 			const auto reply = _helper.call_resolve_finish(res);
 			if (reply) {
 				result = ResolveResult(std::get<1>(*reply));
+				if (*result == ResolveResult::Success) {
+					const auto version = std::array{
+						std::get<2>(*reply),
+						std::get<3>(*reply),
+						std::get<4>(*reply),
+					};
+					_vulnerable = (version < kMinSecureVersion);
+					ResolvedVulnerable = _vulnerable;
+				}
 			}
 			loop.quit();
 		});
@@ -2663,7 +2701,8 @@ void Instance::startProcess() {
 	if (_platform == Platform::Wayland && _mode == WindowMode::Embedded) {
 		_compositor.emplace(
 			QByteArray::fromStdString(
-				GLib::path_get_basename(socketPath + "-wayland")));
+				GLib::path_get_basename(socketPath + "-wayland")),
+			_gpu);
 	}
 
 	auto authObserver = Gio::DBusAuthObserver::new_();
@@ -3041,7 +3080,14 @@ void Instance::registerHelperMethodHandlers() {
 	_helper.signal_handle_resolve().connect([=](
 			Helper,
 			Gio::DBusMethodInvocation invocation) {
-		_helper.complete_resolve(invocation, int(resolve()));
+		const auto result = resolve();
+		const auto success = (result == ResolveResult::Success);
+		_helper.complete_resolve(
+			invocation,
+			int(result),
+			success ? int(webkit_get_major_version()) : 0,
+			success ? int(webkit_get_minor_version()) : 0,
+			success ? int(webkit_get_micro_version()) : 0);
 		return true;
 	});
 
@@ -3253,6 +3299,10 @@ Available Availability() {
 bool HiddenSupported() {
 	Instance instance(true, WindowMode::Hidden);
 	return instance.resolve() == ResolveResult::Success;
+}
+
+bool KnownVulnerable() {
+	return ResolvedVulnerable;
 }
 
 std::unique_ptr<Interface> CreateInstance(Config config) {
