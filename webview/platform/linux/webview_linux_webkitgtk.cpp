@@ -613,6 +613,7 @@ private:
 	Platform _platform = Platform::Any;
 	bool _vulnerable = false;
 	bool _gpu = false;
+	Ui::GL::Backend _glBackend = Ui::GL::Backend::Raster;
 	::base::unique_qptr<QWidget> _widget;
 	::base::unique_qptr<QObject> _x11FocusReturnFilter;
 	::base::unique_qptr<Compositor> _compositor;
@@ -678,6 +679,7 @@ Instance::Instance(bool remoting, WindowMode mode)
 #endif // !DESKTOP_APP_WEBVIEW_WAYLAND_COMPOSITOR
 	const auto glBackend = Ui::GL::ChooseBackendDefault(
 		Ui::GL::CheckCapabilities());
+	_glBackend = glBackend; // Mokagram: reuse the selected backend on WebKit restarts.
 	const auto rhiOpenGL = (glBackend == Ui::GL::Backend::QRhi)
 		&& !Ui::GL::WidgetsRhiVulkan();
 	_gpu = (glBackend == Ui::GL::Backend::OpenGL) || rhiOpenGL;
